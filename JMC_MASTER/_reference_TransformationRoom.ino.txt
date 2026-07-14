@@ -1,0 +1,872 @@
+#include <SPI.h>
+#include <Ethernet.h>
+#include <EthernetUdp.h>
+#include <Controllino.h>
+#include "JMCMotor.h"
+
+// Ethernet settings
+byte mac[] = { 0xBA, 0xAD, 0xF0, 0x0D, 0xCA, 0xFE };
+//byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0x5F };
+IPAddress localIp(192, 168, 1, 112); // Controllino's IP
+unsigned int localPort = 8012;
+
+IPAddress pcIp(192, 168, 1, 100);    // PC IP
+unsigned int pcPort = 8000;
+
+EthernetUDP Udp;
+char packetBuffer[64];
+char *saveptr;
+const int BUFFER_SIZE = 255;
+char cmdBuffer[BUFFER_SIZE];
+// Default velocity array for 6 motors (all start at 5.0 rps)
+float motorVelocities[6] = {0.3, 0.3, 0.3, 0.3, 0.3, 0.3};
+
+// Six Motor configuration 
+const int NUM_MOTORS = 6;
+JMCMotor motors[NUM_MOTORS] = {
+  JMCMotor(0x01),  // Motor 1 with Modbus address 1
+  JMCMotor(0x02),  // Motor 2 with Modbus address 2
+  JMCMotor(0x03),  // Motor 3 with Modbus address 3
+  JMCMotor(0x04),  // Motor 4 with Modbus address 4
+  JMCMotor(0x05),  // Motor 5 with Modbus address 5
+  JMCMotor(0x06)   // Motor 6 with Modbus address 6
+};
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("Starting Program");
+  
+  // Initialize Serial3 for RS485 communication
+  Serial3.begin(115200);
+  Serial3.setTimeout(50);  // BALANCED: Fast response but reliable communication
+  delayMicroseconds(100);  // RESTORED: Required for RS485 initialization
+  Controllino_RS485Init();
+
+  // Ethernet init
+  Ethernet.begin(mac, localIp);
+  Udp.begin(localPort);
+  Serial.println("Ethernet and UDP initialized.");
+
+  // Motor setup - Position mode with default velocities
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].Setup(0.5, 0.5); // acceleration=1, deceleration=1
+    motors[i].setOperationMode(JMCMotor::MODE_POSITION);
+    
+    // Set default velocities to 5.0 rps (using array values)
+    motors[i].setVelocityModeVelocity(motorVelocities[i]);    // Use array value
+    motors[i].setHomingVelocity(1.0);          // HV = 5.0 rps
+    
+    Serial.print("Motor ");
+    Serial.print(i + 1);
+    Serial.print(" initialized - V=");
+    Serial.print(motorVelocities[i]);
+    Serial.println(", HV=1.0");
+  }
+
+  // Send ready message
+  reply("READY:3");
+}
+
+void loop() {
+  handleUDPCommands();
+}
+
+void handleUDPCommands() {
+  int packetSize = Udp.parsePacket();
+  if (packetSize) {
+    memset(cmdBuffer, 0, BUFFER_SIZE);
+    Udp.read(cmdBuffer, BUFFER_SIZE);
+
+    String command = strtok_r(cmdBuffer, ":", &saveptr);
+    reply("RCV: " + String(cmdBuffer));
+
+    // Handle only the specified commands
+    if (command == "P") handlePositionCommand();
+    else if (command == "PA") handlePositionAllCommand();
+    else if (command == "VA") handleVelocityAllCommand();
+    else if (command == "S") handleStatusCommand();
+    else if (command == "SD") handleDetailedStatusCommand();
+    else if (command == "Z") handleZeroCommand();
+    else if (command == "L") handleLoosenBrakeCommand();
+    else if (command == "B") handleBrakeCommand();
+    else if (command == "R") handleResetCommand();
+    else if (command == "I") handleInitCommand();
+    else if (command == "V") handleVelocityCommand();
+    else if (command == "VS") handleVelocityStartCommand();
+    else if (command == "HV") handleHomingVelocityCommand();
+    else if (command.startsWith("H") && command.length() > 1) handleHomingCommand();
+    else if (command == "X") {
+      reply("System restart initiated...");
+      delay(100);
+      asm volatile("jmp 0");  // Restart Controllino
+    }
+    else {
+      reply("INVALID COMMAND");
+    }
+  }
+}
+
+void reply(String message) {
+  Udp.beginPacket(pcIp, pcPort);
+  Udp.write(message.c_str());
+  Udp.endPacket();
+}
+
+// Position Command Handler - Simplified
+void handlePositionCommand() {
+  char* fullCmd = strtok_r(NULL, ":", &saveptr);
+  if (!fullCmd) {
+    reply("Invalid position command");
+    return;
+  }
+  
+  String cmdStr = String(fullCmd);
+  
+  // Handle position read commands
+  if (cmdStr.indexOf('?') >= 0) {
+    handlePositionReadCommand(cmdStr);
+    return;
+  }
+  
+  // Handle movement commands
+  handlePositionMoveCommand(cmdStr);
+}
+
+// Position Reading - Support for up to 6 motors
+void handlePositionReadCommand(String cmdStr) {
+  // P:? - Read Motor 1 position
+  if (cmdStr == "?") {
+    long position = motors[0].getCurrentPosition();
+    reply("P: " + String(position));
+    return;
+  }
+  
+  // Handle specific motor reads like P:,? P:,,? etc.
+  parseAndReadIndividualPositions(cmdStr);
+}
+
+// Parse and read individual motor positions
+void parseAndReadIndividualPositions(String cmdStr) {
+  String response = "P: ";
+  bool hasData = false;
+  
+  // Add a trailing comma to make parsing consistent
+  String workStr = cmdStr + ",";
+  
+  int startIndex = 0;
+  for (int motorIndex = 0; motorIndex < NUM_MOTORS; motorIndex++) {
+    if (motorIndex > 0) response += ",";
+    
+    // Find the next comma
+    int commaIndex = workStr.indexOf(',', startIndex);
+    
+    if (commaIndex == -1) {
+      // No more commas - we're done
+      response += "";
+    } else {
+      // Extract the part between startIndex and commaIndex
+      String part = workStr.substring(startIndex, commaIndex);
+      part.trim();
+      
+      if (part == "?") {
+        long position = motors[motorIndex].getCurrentPosition();
+        response += String(position);
+        hasData = true;
+      } else {
+        response += ""; // Empty slot
+      }
+      
+      // Move to the next part
+      startIndex = commaIndex + 1;
+    }
+  }
+  
+  if (hasData) {
+    reply(response);
+  } else {
+    reply("Invalid position read command");
+  }
+}
+
+// Position Movement - Support for up to 6 motors
+void handlePositionMoveCommand(String cmdStr) {
+  int commaIndex = cmdStr.indexOf(',');
+  
+  // P:1000 - Move Motor 1 only
+  if (commaIndex == -1) {
+    long position = cmdStr.toInt();
+    motors[0].moveToPosition(position, motorVelocities[0], true);
+    reply("INFO:Moving Motor 1 to: " + String(position));
+    return;
+  }
+  
+  // Handle multiple motor movements with SYNCHRONIZED START
+  // Phase 1: Parse and prepare all movements
+  long targetPositions[NUM_MOTORS];
+  bool motorActive[NUM_MOTORS];
+  int activeMotorCount = 0;
+  String response = "INFO:Moving motors to: ";
+  
+  // Initialize arrays
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    targetPositions[i] = 0;
+    motorActive[i] = false;
+  }
+  
+  // Parse all motor targets first
+  String workStr = cmdStr + ",";
+  int startIndex = 0;
+  
+  for (int motorIndex = 0; motorIndex < NUM_MOTORS; motorIndex++) {
+    if (motorIndex > 0) response += ",";
+    
+    // Find the next comma
+    int commaIndex = workStr.indexOf(',', startIndex);
+    
+    if (commaIndex == -1) {
+      response += "";
+    } else {
+      // Extract the part between startIndex and commaIndex
+      String part = workStr.substring(startIndex, commaIndex);
+      part.trim();
+      
+      if (part.length() > 0) {
+        targetPositions[motorIndex] = part.toInt();
+        motorActive[motorIndex] = true;
+        activeMotorCount++;
+        response += String(targetPositions[motorIndex]);
+      } else {
+        response += "";
+      }
+      
+      // Move to the next part
+      startIndex = commaIndex + 1;
+    }
+  }
+  
+  if (activeMotorCount == 0) {
+    reply("INFO:No valid positions provided");
+    return;
+  }
+  
+  // Phase 2: Prepare all motors for movement (no execution yet)
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    if (motorActive[i]) {
+      motors[i].preparePositionMovement(targetPositions[i], motorVelocities[i], true);
+    }
+  }
+  
+  // Phase 3: Enable all motors simultaneously
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    if (motorActive[i]) {
+      motors[i].enableMovement();  // Enable operation (0x001F)
+    }
+  }
+  
+  // OPTIMIZED: Minimal delay for synchronized start
+  delayMicroseconds(100);  // Reduced from 500μs to 100μs
+  
+  // Phase 4: Start all motors simultaneously  
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    if (motorActive[i]) {
+      motors[i].startMovement();  // Start movement (0x000F)
+    }
+  }
+  
+  reply(response + " (INFO:SYNCHRONIZED START)");
+}
+
+// PA Command Handler - Position All (Broadcast to all motors with slave ID 0)
+void handlePositionAllCommand() {
+  char* fullCmd = strtok_r(NULL, ":", &saveptr);
+  if (!fullCmd) {
+    reply("ERROR:Invalid PA command - Usage: PA:position");
+    return;
+  }
+  
+  String cmdStr = String(fullCmd);
+  long targetPosition = cmdStr.toInt();
+  
+  // Calculate target positions for all motors
+  long targetPositions[NUM_MOTORS];
+  String response = "INFO:PA: Moving all motors to position " + String(targetPosition) + " (current positions: ";
+  
+  // Phase 1: Show current positions and calculate targets
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    targetPositions[i] = targetPosition;  // All motors move to same absolute position
+    if (i > 0) response += ",";
+    response += String(motors[i].getCurrentPosition());
+  }
+  response += ")";
+  
+  // Phase 2: Use first motor to broadcast position movement to all motors
+  // (All motors will receive the same command due to slave ID 0)
+  motors[0].broadcastPositionMovement(targetPosition, motorVelocities[0], true);  // true = absolute positioning
+  
+  // Phase 3: Broadcast enable command to all motors
+  motors[0].broadcastEnableMovement();
+  
+  // OPTIMIZED: Minimal delay for broadcast synchronization
+  delayMicroseconds(500);  // Reduced from 10ms to 500μs
+  
+  // Phase 4: Broadcast start command to all motors
+  motors[0].broadcastStartMovement();
+  
+  reply(response + " (BROADCAST - All motors moving to absolute position)");
+}
+
+// VA Command Handler - Velocity All (Broadcast velocity to all motors with slave ID 0)
+void handleVelocityAllCommand() {
+  char* fullCmd = strtok_r(NULL, ":", &saveptr);
+  if (!fullCmd) {
+    reply("Invalid VA command - Usage: VA:velocity or VA:?");
+    return;
+  }
+  
+  String cmdStr = String(fullCmd);
+  
+  // Handle VA read commands with "?"
+  if (cmdStr.indexOf('?') >= 0) {
+    String response = "VA: ";
+    for (int i = 0; i < NUM_MOTORS; i++) {
+      if (i > 0) response += ",";
+      response += String(motorVelocities[i]);
+    }
+    reply(response);
+    return;
+  }
+  
+  float newVelocity = cmdStr.toFloat();
+  
+  if (newVelocity < 0 || newVelocity > 1000.0) {
+    reply("VA: Invalid velocity range (0-1000 rps)");
+    return;
+  }
+  
+  // Update velocity array for all motors
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motorVelocities[i] = newVelocity;
+  }
+  
+  // Broadcast velocity setting to all motors
+  motors[0].broadcastSetVelocity(newVelocity);
+  
+  String response = "VA: Set all motors velocity to " + String(newVelocity) + " rps (BROADCAST)";
+  reply(response);
+}
+
+// Status Command - Simplified
+void handleStatusCommand() {
+  String response = "STATUS:";
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    if (i > 0) response += ",";
+    uint16_t status = motors[i].motorStats();
+//    response += "M" + String(i + 1) + ":0x" + String(status, HEX);
+    response += String(status, HEX);
+  }
+  reply(response);
+}
+
+// Detailed Status Command - Simplified
+void handleDetailedStatusCommand() {
+  String details = "DETAILED STATUS:\n";
+  
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    uint16_t status = motors[i].motorStats();
+    JMCMotor::MotorStatus stat = motors[i].getDetailedStatus();
+    
+    details += "Motor " + String(i + 1) + " (ID " + String(i + 1) + ") - Status: 0x" + String(status, HEX) + "\n";
+    
+    if (stat.motorRunning) details += "  Operation: RUNNING\n";
+    else if (stat.motorHalt) details += "  Operation: HALTED\n";
+    else if (stat.motorEnabled) details += "  Operation: ENABLED\n";
+    else details += "  Operation: DISABLED\n";
+    
+    if (stat.errorStatus) details += "  ERROR ACTIVE\n";
+    if (stat.warning) details += "  WARNING ACTIVE\n";
+    if (stat.targetReached) details += "  TARGET REACHED\n";
+    else details += "  IN MOTION\n";
+    
+    details += "  Position: " + String(motors[i].getCurrentPosition()) + "\n";
+    details += "  Velocity: " + String(motors[i].getCurrentVelocity()) + "\n";
+    details += "-------------------\n";
+  }
+  
+  reply(details);
+}
+
+// Zero Command - Set current position as zero for all motors
+void handleZeroCommand() {
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].setZeroPosition();
+  }
+  reply("All motors set to zero position");
+}
+
+// Loosen Brake Command
+void handleLoosenBrakeCommand() {
+  char* fullCmd = strtok_r(NULL, ":", &saveptr);
+  
+  if (!fullCmd || String(fullCmd) == "") {
+    // L: - Loosen brakes for all motors
+    for (int i = 0; i < NUM_MOTORS; i++) {
+      motors[i].loosenBrake();
+    }
+    reply("All motor brakes loosened");
+    return;
+  }
+  
+  String cmdStr = String(fullCmd);
+  int slaveId = cmdStr.toInt();
+  
+  if (slaveId >= 1 && slaveId <= NUM_MOTORS) {
+    motors[slaveId - 1].loosenBrake();
+    reply("Motor " + String(slaveId) + " brake loosened");
+  } else {
+    reply("Invalid slave ID. Use 1-6");
+  }
+}
+
+// Brake Command - SYNCHRONIZED STOPPING
+void handleBrakeCommand() {
+  char* subCmd = strtok_r(NULL, ",", &saveptr);
+  
+  if (!subCmd) {
+    // B: - Stop all motors with deceleration (SYNCHRONIZED)
+    for (int i = 0; i < NUM_MOTORS; i++) {
+      motors[i].stopMovement();  // Synchronized standard stop
+    }
+    reply("All motors stopped with deceleration (SYNCHRONIZED)");
+    return;
+  }
+
+  int brakeType = atoi(subCmd);
+  
+  // Synchronized stopping based on brake type
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    switch (brakeType) {
+      case 1: 
+        motors[i].quickStopMovement(JMCMotor::QUICK_STOP_FAST);
+        break;
+      case 3: 
+        motors[i].quickStopMovement(JMCMotor::QUICK_STOP_IMMEDIATE);
+        break;
+      default: 
+        motors[i].stopMovement();
+    }
+  }
+  
+  String response = "Brake applied (SYNCHRONIZED) - Type: ";
+  if (brakeType == 1) response += "Quick stop";
+  else if (brakeType == 3) response += "Immediate stop";
+  else response += "Standard stop";
+  
+  reply(response);
+}
+
+// Reset Command - Reset all motors
+void handleResetCommand() {
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].AlarmReset();
+    motors[i].Setup(0.5, 0.5); // acceleration=1, deceleration=1
+    motors[i].setOperationMode(JMCMotor::MODE_POSITION);
+  }
+  reply("All motors reset complete");
+}
+
+// Initialize Command - Show available motors and their IDs
+void handleInitCommand() {
+  String response = "MOTOR INITIALIZATION:\n";
+  int detectedMotors = 0;
+  
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    response += "Motor " + String(i + 1) + " (Slave ID " + String(i + 1) + "): ";
+    
+    // Try to read status to check if motor is present
+    uint16_t status = motors[i].motorStats();
+    
+    if (status != 0xFFFF && status != 0x0000) {
+      // Motor is responding
+      detectedMotors++;
+      
+      // Initialize the motor
+      motors[i].AlarmReset();
+      motors[i].setOperationMode(JMCMotor::MODE_POSITION);
+      
+      response += "DETECTED - Status: 0x" + String(status, HEX) + "\n";
+      response += "  Position: " + String(motors[i].getCurrentPosition()) + "\n";
+    } else {
+      response += "NOT DETECTED\n";
+      response += "  Check: Power, Address, RS485 wiring\n";
+    }
+  }
+  
+  response += "\nAvailable motors: " + String(detectedMotors) + " of " + String(NUM_MOTORS);
+  response += "\nMotor IDs: ";
+  
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    if (i > 0) response += ", ";
+    response += String(i + 1);
+  }
+  
+  reply(response);
+}
+
+// V Command Handler - Unified Velocity Control
+void handleVelocityCommand() {
+  char* fullCmd = strtok_r(NULL, ":", &saveptr);
+  if (!fullCmd) {
+    reply("Invalid V command");
+    return;
+  }
+  
+  String cmdStr = String(fullCmd);
+  
+  // Handle V read commands with "?"
+  if (cmdStr.indexOf('?') >= 0) {
+    handleVReadCommand(cmdStr);
+    return;
+  }
+  
+  // Handle V set commands
+  handleVSetCommand(cmdStr);
+}
+
+// V Read Command Handler
+void handleVReadCommand(String cmdStr) {
+  // V:? - Read Motor 1 velocity
+  if (cmdStr == "?") {
+    reply("V: " + String(motorVelocities[0]));
+    return;
+  }
+  
+  // Parse multiple motor V reads
+  String response = "V: ";
+  bool hasData = false;
+  
+  // Add a trailing comma to make parsing consistent
+  String workStr = cmdStr + ",";
+  
+  int startIndex = 0;
+  for (int motorIndex = 0; motorIndex < NUM_MOTORS; motorIndex++) {
+    if (motorIndex > 0) response += ",";
+    
+    // Find the next comma
+    int commaIndex = workStr.indexOf(',', startIndex);
+    
+    if (commaIndex == -1) {
+      // No more commas - we're done
+      response += "";
+    } else {
+      // Extract the part between startIndex and commaIndex
+      String part = workStr.substring(startIndex, commaIndex);
+      part.trim();
+      
+      if (part == "?") {
+        response += String(motorVelocities[motorIndex]);
+        hasData = true;
+      } else {
+        response += "";
+      }
+      
+      // Move to the next part
+      startIndex = commaIndex + 1;
+    }
+  }
+  
+  if (hasData) {
+    reply(response);
+  } else {
+    reply("Invalid V read command");
+  }
+}
+
+// V Set Command Handler
+void handleVSetCommand(String cmdStr) {
+  int commaIndex = cmdStr.indexOf(',');
+  
+  // V:5.0 - Set Motor 1 velocity only
+  if (commaIndex == -1) {
+    float velocity = cmdStr.toFloat();
+    motorVelocities[0] = velocity;  // Store in array
+    reply("Set Motor 1 V: " + String(velocity));
+    return;
+  }
+  
+  // Handle multiple motor V settings
+  String response = "Set V: ";
+  bool anySet = false;
+  
+  // Add a trailing comma to make parsing consistent
+  String workStr = cmdStr + ",";
+  
+  int startIndex = 0;
+  for (int motorIndex = 0; motorIndex < NUM_MOTORS; motorIndex++) {
+    if (motorIndex > 0) response += ",";
+    
+    // Find the next comma
+    int commaIndex = workStr.indexOf(',', startIndex);
+    
+    if (commaIndex == -1) {
+      // No more commas - we're done
+      response += "";
+    } else {
+      // Extract the part between startIndex and commaIndex
+      String part = workStr.substring(startIndex, commaIndex);
+      part.trim();
+      
+      if (part.length() > 0) {
+        float velocity = part.toFloat();
+        motorVelocities[motorIndex] = velocity;  // Store in array
+        response += String(velocity);
+        anySet = true;
+      } else {
+        response += "";
+      }
+      
+      // Move to the next part
+      startIndex = commaIndex + 1;
+    }
+  }
+  
+  if (anySet) {
+    reply(response);
+  } else {
+    reply("No valid V values provided");
+  }
+}
+
+
+
+// VS Command Handler - Start Velocity Mode for All Motors (SYNCHRONIZED)
+void handleVelocityStartCommand() {
+  // Start all motors in velocity mode at their stored V speeds
+  String response = "Starting velocity mode - Motors running at V speeds: ";
+  
+  // Build response string first
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    if (i > 0) response += ",";
+    response += String(motorVelocities[i]);
+  }
+  
+  // Phase 1: Prepare all motors for velocity mode
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].prepareVelocityMode(motorVelocities[i]);  // Set velocity mode and target
+  }
+  
+  // Phase 2: Enable all motors simultaneously
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].enableMovement();  // Enable operation (0x001F)
+  }
+  
+  // OPTIMIZED: Minimal delay for synchronized start
+  delayMicroseconds(100);  // Reduced from 500μs to 100μs
+  
+  // Phase 3: Start all motors simultaneously  
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].startMovement();  // Start velocity mode (0x000F)
+  }
+  
+  reply(response + " (SYNCHRONIZED START - Endless operation until stopped)");
+}
+
+// HV Command Handler - Homing Velocity (0x6099)
+void handleHomingVelocityCommand() {
+  char* fullCmd = strtok_r(NULL, ":", &saveptr);
+  if (!fullCmd) {
+    reply("Invalid HV command");
+    return;
+  }
+  
+  String cmdStr = String(fullCmd);
+  
+  // Handle HV read commands with "?"
+  if (cmdStr.indexOf('?') >= 0) {
+    handleHVReadCommand(cmdStr);
+    return;
+  }
+  
+  // Handle HV set commands
+  handleHVSetCommand(cmdStr);
+}
+
+// HV Read Command Handler
+void handleHVReadCommand(String cmdStr) {
+  // HV:? - Read Motor 1 HV
+  if (cmdStr == "?") {
+    float hv = motors[0].getHomingVelocity();
+    reply("HV: " + String(hv));
+    return;
+  }
+  
+  // Parse multiple motor HV reads
+  String response = "HV: ";
+  bool hasData = false;
+  
+  // Add a trailing comma to make parsing consistent
+  String workStr = cmdStr + ",";
+  
+  int startIndex = 0;
+  for (int motorIndex = 0; motorIndex < NUM_MOTORS; motorIndex++) {
+    if (motorIndex > 0) response += ",";
+    
+    // Find the next comma
+    int commaIndex = workStr.indexOf(',', startIndex);
+    
+    if (commaIndex == -1) {
+      // No more commas - we're done
+      response += "";
+    } else {
+      // Extract the part between startIndex and commaIndex
+      String part = workStr.substring(startIndex, commaIndex);
+      part.trim();
+      
+      if (part == "?") {
+        float hv = motors[motorIndex].getHomingVelocity();
+        response += String(hv);
+        hasData = true;
+      } else {
+        response += "";
+      }
+      
+      // Move to the next part
+      startIndex = commaIndex + 1;
+    }
+  }
+  
+  if (hasData) {
+    reply(response);
+  } else {
+    reply("Invalid HV read command");
+  }
+}
+
+// HV Set Command Handler
+void handleHVSetCommand(String cmdStr) {
+  int commaIndex = cmdStr.indexOf(',');
+  
+  // HV:5.0 - Set Motor 1 HV only
+  if (commaIndex == -1) {
+    float velocity = cmdStr.toFloat();
+    motors[0].setHomingVelocity(velocity);
+    reply("Set Motor 1 HV: " + String(velocity));
+    return;
+  }
+  
+  // Handle multiple motor HV settings
+  String response = "Set HV: ";
+  bool anySet = false;
+  
+  // Add a trailing comma to make parsing consistent
+  String workStr = cmdStr + ",";
+  
+  int startIndex = 0;
+  for (int motorIndex = 0; motorIndex < NUM_MOTORS; motorIndex++) {
+    if (motorIndex > 0) response += ",";
+    
+    // Find the next comma
+    int commaIndex = workStr.indexOf(',', startIndex);
+    
+    if (commaIndex == -1) {
+      // No more commas - we're done
+      response += "";
+    } else {
+      // Extract the part between startIndex and commaIndex
+      String part = workStr.substring(startIndex, commaIndex);
+      part.trim();
+      
+      if (part.length() > 0) {
+        float velocity = part.toFloat();
+        motors[motorIndex].setHomingVelocity(velocity);
+        response += String(velocity);
+        anySet = true;
+      } else {
+        response += "";
+      }
+      
+      // Move to the next part
+      startIndex = commaIndex + 1;
+    }
+  }
+  
+  if (anySet) {
+    reply(response);
+  } else {
+    reply("No valid HV values provided");
+  }
+}
+
+// H Command Handler - Homing Methods 1-12
+void handleHomingCommand() {
+  // Extract method number from command (e.g., "H1", "H12")
+  String command = strtok_r(cmdBuffer, ":", &saveptr);
+  String methodStr = command.substring(1);  // Remove 'H' prefix
+  int method = methodStr.toInt();
+  
+  if (method < 1 || method > 12) {
+    reply("Invalid homing method. Use H1-H12");
+    return;
+  }
+  
+  // Determine which motors to home based on additional parameters
+  char* fullCmd = strtok_r(NULL, ":", &saveptr);
+  
+  if (!fullCmd) {
+    // H<method>: - Home all motors with specified method
+    String response = "Starting homing method " + String(method) + " for all motors";
+    
+    for (int i = 0; i < NUM_MOTORS; i++) {
+      motors[i].performHoming(method);
+    }
+    
+    reply(response + " - Check status for completion");
+    return;
+  }
+  
+  // Parse motor selection if provided
+  String cmdStr = String(fullCmd);
+  handleSelectiveHoming(method, cmdStr);
+}
+
+// Selective Homing Handler
+void handleSelectiveHoming(int method, String cmdStr) {
+  String response = "Homing method " + String(method) + " for motors: ";
+  bool anyHoming = false;
+  
+  // Add a trailing comma to make parsing consistent
+  String workStr = cmdStr + ",";
+  
+  int startIndex = 0;
+  for (int motorIndex = 0; motorIndex < NUM_MOTORS; motorIndex++) {
+    if (motorIndex > 0) response += ",";
+    
+    // Find the next comma
+    int commaIndex = workStr.indexOf(',', startIndex);
+    
+    if (commaIndex == -1) {
+      // No more commas - we're done
+      response += "";
+    } else {
+      // Extract the part between startIndex and commaIndex
+      String part = workStr.substring(startIndex, commaIndex);
+      part.trim();
+      
+      if (part == "1" || (motorIndex == 0 && part.length() > 0)) {
+        motors[motorIndex].performHoming(method);
+        response += String(motorIndex + 1);
+        anyHoming = true;
+      } else {
+        response += "";
+      }
+      
+      // Move to the next part
+      startIndex = commaIndex + 1;
+    }
+  }
+  
+  if (anyHoming) {
+    reply(response + " - Check status for completion");
+  } else {
+    reply("No motors selected for homing");
+  }
+}
